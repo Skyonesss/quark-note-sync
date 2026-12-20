@@ -22,6 +22,7 @@ Vault usage comes from the file sizes Obsidian has indexed. The dashboard does n
 
 - **Sync scope** lets you include folders and file extensions and set an optional size limit on this device. Preview which paths would be included before saving. Files outside the scope stay where they are. Re-including a path resumes sync using its saved history.
 - The dashboard shows the current file and transfer progress. Upload progress updates per completed part. On mobile, download progress updates when the native bridge returns the file. To retry a failed path, select **Retry file** in the sync details. The plugin rechecks the current local and cloud versions before retrying that file.
+- Multipart uploads use three concurrent workers by default and can be configured from one to eight in settings. Three is a balanced choice for most desktop and mobile networks. On mobile, two to three workers are recommended to avoid saturating the connection or triggering throttling.
 - Right-click a synced file and choose **View Quark version history**. You can compare earlier text versions with the current note, restore a copy, or explicitly restore at the original path. Use **Version history** on the dashboard to find files deleted through sync.
 
 ### On-demand attachments and conflict resolution

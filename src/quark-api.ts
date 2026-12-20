@@ -3,6 +3,7 @@ import { sniffPayloadMime } from './share-api.ts';
 import { hasAsciiControl } from './core.ts';
 import { md5Base64, md5Hex, sha1Hex, sha256Hex } from './hash.ts';
 import { readUploadCheckpoint, type UploadCheckpoint, type UploadCheckpointStore } from './upload-checkpoint.ts';
+import { DEFAULT_UPLOAD_CONCURRENCY, normalizeUploadConcurrency } from './upload-concurrency.ts';
 import type { HttpRequest, HttpResponse } from './transport';
 import { classifyQuarkUrl, QuarkTransportError } from './transport.ts';
 
@@ -66,10 +67,17 @@ export class QuarkClient {
 	private readonly transport: HttpRequester;
 	private cookie: string;
 	private accountId: string | null | undefined;
+	private readonly uploadConcurrency: number;
 
-	constructor(transport: HttpRequester, cookie: string, private readonly uploadCheckpoints?: UploadCheckpointStore) {
+	constructor(
+		transport: HttpRequester,
+		cookie: string,
+		private readonly uploadCheckpoints?: UploadCheckpointStore,
+		uploadConcurrency: number = DEFAULT_UPLOAD_CONCURRENCY,
+	) {
 		this.transport = transport;
 		this.cookie = cookie;
+		this.uploadConcurrency = normalizeUploadConcurrency(uploadConcurrency);
 	}
 
 	get sessionCookie(): string {
@@ -291,7 +299,7 @@ export class QuarkClient {
 		const now = Date.now();
 		const pre = asRecord(await this.requestApi(`${DRIVE_API}/file/upload/pre`, 'POST', {}, {
 			ccp_hash_update: true,
-			parallel_upload: false,
+			parallel_upload: this.uploadConcurrency > 1,
 			same_path_reuse: true,
 			pdir_fid: parentId,
 			dir_name: '',
@@ -347,47 +355,91 @@ export class QuarkClient {
 	): Promise<RemoteFile> {
 		const { taskId, authInfo, objectKey, bucket, uploadId, uploadHost, partSize, etags } = checkpoint;
 		const totalParts = Math.max(1, Math.ceil(content.byteLength / partSize));
-		if (etags.length) onProgress?.(Math.min(etags.length * partSize, content.byteLength));
-		for (let partNumber = etags.length + 1; partNumber <= totalParts; partNumber += 1) {
-			const start = (partNumber - 1) * partSize;
-			const part = content.subarray(start, Math.min(start + partSize, content.byteLength));
-			const partUrl = buildPartUrl(uploadHost, objectKey, partNumber, uploadId);
-			const date = new Date().toUTCString();
-			const authMeta = [
-				'PUT',
-				'',
-				'application/octet-stream',
-				date,
-				`x-oss-date:${date}`,
-				`x-oss-user-agent:${OSS_USER_AGENT}`,
-				`/${bucket}/${objectKey}?partNumber=${partNumber}&uploadId=${uploadId}`,
-			].join('\n');
-			const auth = asRecord(await this.requestApi(`${DRIVE_API}/file/upload/auth`, 'POST', {}, {
-				task_id: taskId,
-				auth_info: authInfo,
-				auth_meta: authMeta,
-			}));
-			const authorization = requiredString(auth.auth_key, '夸克上传授权响应缺少 auth_key');
-			const uploaded = await this.transport.request({
-				url: partUrl,
-				method: 'PUT',
-				purpose: 'upload',
-				body: part,
-				headers: {
-					Authorization: authorization,
-					'Content-Type': 'application/octet-stream',
-					'Content-Length': String(part.byteLength),
-					'Referer': 'https://pan.quark.cn/',
-					'x-oss-date': date,
-					'x-oss-user-agent': OSS_USER_AGENT,
-				},
-			});
-			assertUploadStatus(uploaded, false);
-			const etag = uploaded.headers.etag?.replace(/^"|"$/g, '');
-			if (!etag || !/^[a-f\d]{1,128}$/i.test(etag)) throw new Error('夸克对象存储未返回有效 ETag');
-			etags.push(etag);
-			await this.saveUploadCheckpoint(checkpoint.key, checkpoint);
-			onProgress?.(start + part.byteLength);
+		let uploadedBytes = Math.min(etags.length * partSize, content.byteLength);
+		if (etags.length) onProgress?.(uploadedBytes);
+		const firstPartNumber = etags.length + 1;
+		if (firstPartNumber <= totalParts) {
+			const pendingEtags: Array<string | undefined> = [];
+			let nextPartNumber = firstPartNumber;
+			let failed = false;
+			let failure: unknown;
+			let checkpointWrite = Promise.resolve();
+			const persistCheckpoint = (): Promise<void> => {
+				const snapshot = { ...checkpoint, etags: [...checkpoint.etags] };
+				checkpointWrite = checkpointWrite.then(() => this.saveUploadCheckpoint(checkpoint.key, snapshot));
+				return checkpointWrite;
+			};
+			const advanceCheckpoint = (): void => {
+				while (checkpoint.etags.length < totalParts) {
+					const etag = pendingEtags[checkpoint.etags.length];
+					if (!etag) break;
+					checkpoint.etags.push(etag);
+				}
+			};
+			const uploadPart = async (partNumber: number): Promise<void> => {
+				const start = (partNumber - 1) * partSize;
+				const part = content.subarray(start, Math.min(start + partSize, content.byteLength));
+				const partUrl = buildPartUrl(uploadHost, objectKey, partNumber, uploadId);
+				const date = new Date().toUTCString();
+				const authMeta = [
+					'PUT',
+					'',
+					'application/octet-stream',
+					date,
+					`x-oss-date:${date}`,
+					`x-oss-user-agent:${OSS_USER_AGENT}`,
+					`/${bucket}/${objectKey}?partNumber=${partNumber}&uploadId=${uploadId}`,
+				].join('\n');
+				try {
+					const auth = asRecord(await this.requestApi(`${DRIVE_API}/file/upload/auth`, 'POST', {}, {
+						task_id: taskId,
+						auth_info: authInfo,
+						auth_meta: authMeta,
+					}));
+					const authorization = requiredString(auth.auth_key, '夸克上传授权响应缺少 auth_key');
+					const uploaded = await this.transport.request({
+						url: partUrl,
+						method: 'PUT',
+						purpose: 'upload',
+						body: part,
+						headers: {
+							Authorization: authorization,
+							'Content-Type': 'application/octet-stream',
+							'Content-Length': String(part.byteLength),
+							'Referer': 'https://pan.quark.cn/',
+							'x-oss-date': date,
+							'x-oss-user-agent': OSS_USER_AGENT,
+						},
+					});
+					assertUploadStatus(uploaded, false);
+					const etag = uploaded.headers.etag?.replace(/^"|"$/g, '');
+					if (!etag || !/^[a-f\d]{1,128}$/i.test(etag)) throw new Error('夸克对象存储未返回有效 ETag');
+					// A sibling failure makes this result unsafe to checkpoint. The retry will
+					// re-upload this part instead of relying on an unknown remote state.
+					if (failed) return;
+					pendingEtags[partNumber - 1] = etag;
+					uploadedBytes += part.byteLength;
+					advanceCheckpoint();
+					await persistCheckpoint();
+					onProgress?.(uploadedBytes);
+				} catch (error) {
+					if (!failed) {
+						failed = true;
+						failure = error;
+					}
+				}
+			};
+			const worker = async (): Promise<void> => {
+				while (!failed) {
+					const partNumber = nextPartNumber++;
+					if (partNumber > totalParts) return;
+					await uploadPart(partNumber);
+				}
+			};
+			const workers = Math.min(this.uploadConcurrency, totalParts - firstPartNumber + 1);
+			await Promise.all(Array.from({ length: workers }, () => worker()));
+			await checkpointWrite;
+			if (failed) throw failure;
 		}
 
 		if (!checkpoint.committed) {

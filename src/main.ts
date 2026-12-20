@@ -61,6 +61,7 @@ import { OfflineStorageModal, type OfflineStorageEntry } from './offline-storage
 import { ConflictResolutionModal } from './conflict-resolution.ts';
 import { collectNoteReferences, indexLocalCopies, publicShareReferenceKey } from './reference-manager.ts';
 import type { PdfReadingPosition } from './pdf-preview.ts';
+import { MAX_UPLOAD_CONCURRENCY, MIN_UPLOAD_CONCURRENCY, isValidUploadConcurrency, normalizeUploadConcurrency } from './upload-concurrency.ts';
 
 const PLUGIN_ID = 'quark-note-sync';
 const DEFAULT_CLOUD_DIRECTORY = 'Obsidian Notes';
@@ -80,6 +81,7 @@ interface PluginSettings {
 	syncOnStartup: boolean;
 	sessionExpired: boolean;
 	autoSyncIntervalMinutes: number;
+	uploadConcurrency: number;
 	initialSyncCompleted: boolean;
 	lastSummary: SyncSummary | null;
 	lastSyncedAt: number | null;
@@ -1070,7 +1072,7 @@ export default class QuarkNoteSyncPlugin extends Plugin {
 		}
 	}
 
-	get settingsView(): Pick<PluginSettings, 'language' | 'cloudDirectoryName' | 'deviceName' | 'autoSync' | 'syncOnStartup' | 'autoSyncIntervalMinutes' | 'lastSummary'> {
+	get settingsView(): Pick<PluginSettings, 'language' | 'cloudDirectoryName' | 'deviceName' | 'autoSync' | 'syncOnStartup' | 'autoSyncIntervalMinutes' | 'uploadConcurrency' | 'lastSummary'> {
 		return this.config;
 	}
 
@@ -1321,6 +1323,20 @@ export default class QuarkNoteSyncPlugin extends Plugin {
 		await this.persistData();
 		this.refreshAutoSyncTimer();
 		new Notice(`自动同步间隔已设为 ${this.config.autoSyncIntervalMinutes} 分钟`);
+	}
+
+	async setUploadConcurrency(value: number): Promise<void> {
+		if (this.busy || this.unloading) {
+			new Notice('同步运行期间不能修改设置');
+			return;
+		}
+		if (!isValidUploadConcurrency(value)) {
+			new Notice(`上传线程数请输入 ${MIN_UPLOAD_CONCURRENCY} 至 ${MAX_UPLOAD_CONCURRENCY}`);
+			return;
+		}
+		this.config.uploadConcurrency = normalizeUploadConcurrency(value);
+		await this.persistData();
+		new Notice(`上传线程数已设为 ${this.config.uploadConcurrency}`);
 	}
 
 	private renderDeferredAttachmentLinks(element: HTMLElement, sourcePath: string, child: QuarkInlineMediaChild): void {
@@ -1980,7 +1996,7 @@ export default class QuarkNoteSyncPlugin extends Plugin {
 			set: (key, value) => {
 				this.app.secretStorage.setSecret(`${PLUGIN_ID}-upload-${key}`, value ? JSON.stringify(value) : '');
 			},
-		});
+		}, this.config.uploadConcurrency);
 	}
 
 	private createTransport(): QuarkTransport {
@@ -2096,6 +2112,7 @@ export default class QuarkNoteSyncPlugin extends Plugin {
 				syncOnStartup: this.config.syncOnStartup,
 				sessionExpired: this.config.sessionExpired,
 				autoSyncIntervalMinutes: this.config.autoSyncIntervalMinutes,
+				uploadConcurrency: this.config.uploadConcurrency,
 				initialSyncCompleted: this.config.initialSyncCompleted,
 				lastSummary: this.config.lastSummary,
 				lastSyncedAt: this.config.lastSyncedAt,
@@ -2272,6 +2289,26 @@ class QuarkSettingsTab extends PluginSettingTab {
 						.setButtonText(copy.save)
 						.setDisabled(this.plugin.isBusy)
 						.onClick(() => void this.plugin.setAutoSyncInterval(Number(intervalInput.getValue()))));
+				},
+			},
+			{
+				name: copy.uploadConcurrency,
+				desc: copy.uploadConcurrencyHelp,
+				render: (row) => {
+					let concurrencyInput!: TextComponent;
+					row.addText((text) => {
+						concurrencyInput = text;
+						text.inputEl.type = 'number';
+						text.inputEl.min = String(MIN_UPLOAD_CONCURRENCY);
+						text.inputEl.max = String(MAX_UPLOAD_CONCURRENCY);
+						text.inputEl.step = '1';
+						text.setValue(String(this.plugin.settingsView.uploadConcurrency));
+						text.setDisabled(this.plugin.isBusy);
+					})
+						.addButton((button) => button
+						.setButtonText(copy.save)
+						.setDisabled(this.plugin.isBusy)
+						.onClick(() => void this.plugin.setUploadConcurrency(Number(concurrencyInput.getValue()))));
 				},
 			},
 			{
@@ -2789,6 +2826,7 @@ function normalizeSettings(data: PersistedData): PluginSettings {
 	const interval = typeof data.autoSyncIntervalMinutes === 'number' && Number.isFinite(data.autoSyncIntervalMinutes)
 		? Math.min(1440, Math.max(1, Math.floor(data.autoSyncIntervalMinutes)))
 		: DEFAULT_AUTO_SYNC_MINUTES;
+	const uploadConcurrency = normalizeUploadConcurrency(data.uploadConcurrency);
 	return {
 		language: data.language === 'en' ? 'en' : 'zh-CN',
 		syncScope: normalizeSyncScope(data.syncScope),
@@ -2803,6 +2841,7 @@ function normalizeSettings(data: PersistedData): PluginSettings {
 		syncOnStartup: data.syncOnStartup === true && data.initialSyncCompleted === true,
 		sessionExpired: data.sessionExpired === true,
 		autoSyncIntervalMinutes: interval,
+		uploadConcurrency,
 		initialSyncCompleted: data.initialSyncCompleted === true,
 		lastSummary: normalizeSummary(data.lastSummary),
 		lastSyncedAt: typeof data.lastSyncedAt === 'number' && Number.isSafeInteger(data.lastSyncedAt) && data.lastSyncedAt > 0 && data.lastSyncedAt <= 8.64e15

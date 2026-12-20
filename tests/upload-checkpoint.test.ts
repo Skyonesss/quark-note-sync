@@ -17,30 +17,38 @@ function fixture() {
 	const parts: string[] = [];
 	const commits: string[] = [];
 	const controls = {
-		visible: false, failPart: true, expireUpload: false, expireAuthorization: false, failFinish: false,
+		visible: false, failPart: true, expireUpload: false, expireAuthorization: false, failFinish: false, delayUpload: false,
 	};
+	const uploadActivity = { inFlight: 0, maxInFlight: 0 };
 	let tasks = 0;
 	function response(body: unknown, status = 200, headers: Record<string, string> = {}): HttpResponse {
 		const text = typeof body === 'string' ? body : JSON.stringify(body);
 		return { status, url: '', headers, data: new TextEncoder().encode(text), text: () => text };
 	}
-	function client(cookie = 'sid=fixture-a'): QuarkClient {
+	function client(cookie = 'sid=fixture-a', uploadConcurrency = 1): QuarkClient {
 		return new QuarkClient({
 			request: async (request: HttpRequest): Promise<HttpResponse> => {
 				const url = new URL(request.url);
 				if (request.purpose === 'upload') {
 					const upload = url.searchParams.get('uploadId');
 					if (request.method === 'PUT') {
+						uploadActivity.inFlight += 1;
+						uploadActivity.maxInFlight = Math.max(uploadActivity.maxInFlight, uploadActivity.inFlight);
+						if (controls.delayUpload) await new Promise((resolve) => setTimeout(resolve, 2));
 						const part = url.searchParams.get('partNumber');
-						parts.push(`${upload}/${part}`);
-						if (part === '2' && controls.failPart) {
-							controls.failPart = false;
-							return response('', 503);
+						try {
+							parts.push(`${upload}/${part}`);
+							if (part === '2' && controls.failPart) {
+								controls.failPart = false;
+								return response('', 503);
+							}
+							if (upload === 'upload-1' && controls.expireUpload) {
+								return response('<Error><Code>NoSuchUpload</Code></Error>', 404);
+							}
+							return response('', 200, { etag: `"ab${part}"` });
+						} finally {
+							uploadActivity.inFlight -= 1;
 						}
-						if (upload === 'upload-1' && controls.expireUpload) {
-							return response('<Error><Code>NoSuchUpload</Code></Error>', 404);
-						}
-						return response('', 200, { etag: `"ab${part}"` });
 					}
 					commits.push(new TextDecoder().decode(request.body as Uint8Array));
 					return response('');
@@ -78,9 +86,9 @@ function fixture() {
 				}
 				throw new Error(`Unexpected fixture request: ${url.pathname}`);
 			},
-		}, cookie, store);
+		}, cookie, store, uploadConcurrency);
 	}
-	return { client, parts, commits, controls, persisted };
+	return { client, parts, commits, controls, persisted, uploadActivity };
 }
 
 test('a new sync client resumes persisted completed parts and delegates the remaining pieces', async () => {
@@ -150,6 +158,29 @@ test('concurrent retries of the same content share a single multipart task', asy
 	assert.equal(first.fid, second.fid);
 	assert.deepEqual(parts, ['upload-1/1', 'upload-1/2', 'upload-1/3']);
 	assert.equal(commits.length, 1);
+});
+
+test('multipart parts use the configured concurrency and commit ETags in part order', async () => {
+	const { client, controls, parts, commits, uploadActivity } = fixture();
+	controls.failPart = false;
+	controls.delayUpload = true;
+	await client('sid=fixture-a', 3).uploadFile('folder', 'known.bin', contents);
+	assert.equal(uploadActivity.maxInFlight, 3);
+	assert.deepEqual(new Set(parts), new Set(['upload-1/1', 'upload-1/2', 'upload-1/3']));
+	assert.deepEqual([...commits[0].matchAll(/<PartNumber>(\d+)<\/PartNumber><ETag>"([^"]+)"/g)].map((entry) => entry.slice(1)), [
+		['1', 'ab1'], ['2', 'ab2'], ['3', 'ab3'],
+	]);
+});
+
+test('a failed concurrent part can resume from the safe checkpoint on retry', async () => {
+	const { client, controls, persisted, commits } = fixture();
+	controls.delayUpload = true;
+	await assert.rejects(() => client('sid=fixture-a', 3).uploadFile('folder', 'known.bin', contents), /503/);
+	assert.equal(persisted.size, 1);
+	await client('sid=fixture-a', 3).uploadFile('folder', 'known.bin', contents);
+	assert.deepEqual([...commits[0].matchAll(/<PartNumber>(\d+)<\/PartNumber><ETag>"([^\"]+)"/g)].map((entry) => entry.slice(1)), [
+		['1', 'ab1'], ['2', 'ab2'], ['3', 'ab3'],
+	]);
 });
 
 test('a corrupted local upload endpoint is ignored', async () => {
